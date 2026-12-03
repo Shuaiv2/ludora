@@ -91,9 +91,9 @@ public sealed record UserSettings
     public bool ScreenKindEnabled(ScreenKind kind) => kind switch
     {
         ScreenKind.Objective => ScreenObjective,
-        ScreenKind.Info => ScreenInfo,
+        ScreenKind.Info or ScreenKind.Vehicle or ScreenKind.Prompt => ScreenInfo,
         ScreenKind.Notify or ScreenKind.Phone => ScreenNotify,
-        ScreenKind.Description => ScreenDescription,
+        ScreenKind.Description or ScreenKind.Menu => ScreenDescription,
         _ => false,
     };
     /// <summary>

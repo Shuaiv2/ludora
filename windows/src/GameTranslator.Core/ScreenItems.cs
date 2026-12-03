@@ -13,6 +13,24 @@ public sealed record ScreenMessage(bool FromMe, string Text, string Source);
 public sealed record ScreenItem(string Text, string Source, TextBox Box, double LineHeight, string Placement, string Theme,
     string? Speaker = null, IReadOnlyList<ScreenMessage>? Messages = null)
 {
+    /// <summary>Kart başlığı (BÜYÜK HARF, çevrilmiş) ve İngilizce kaynağı; gövde <c>Text</c>'te kalır.</summary>
+    public string? Title { get; init; }
+    public string? TitleSource { get; init; }
+    /// <summary>Ayna kartı: oyunun kendi kartının kopyası (<c>Bg</c> zemin, <c>Fg</c> yazı rengi, "#rrggbb"); <c>Plain</c>: kartsız yazı.</summary>
+    public bool Mirror { get; init; }
+    public bool Plain { get; init; }
+    public string? Bg { get; init; }
+    public string? Fg { get; init; }
+    /// <summary>"label" yerleşimi: "prompt" (düğme istemi) ya da "cell" (liste hücresi); istemde <c>Side</c> = "left".</summary>
+    public string? Style { get; init; }
+    public string? Side { get; init; }
+    /// <summary>Araç panelinde değer hücresi: "right".</summary>
+    public string? Align { get; init; }
+    /// <summary>Etiketin/hücrenin sağa uzayabileceği en uzak kenar (normalize).</summary>
+    public double? MaxRight { get; init; }
+    /// <summary>Liste hücresi: BÜYÜK HARF başlık mı.</summary>
+    public bool? Caps { get; init; }
+
     public static ScreenItem Over(ScreenBlock block, string text, string source, string theme) =>
         new(text, source, ToTextBox(block.Box), block.LineHeight, "over", theme, block.Speaker);
 

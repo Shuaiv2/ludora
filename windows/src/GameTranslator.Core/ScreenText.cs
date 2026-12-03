@@ -10,7 +10,21 @@ public sealed record ScreenLine(string Text, ScreenBox Rect, float Confidence = 
 
 public enum ScreenMode { Game, Map, Menu, Phone }
 
-public enum ScreenKind { Objective, Info, Notify, Description, Phone }
+public enum ScreenKind { Objective, Info, Notify, Description, Phone, Vehicle, Prompt, Menu }
+
+/// <summary>
+/// Araç bilgi panelindeki, düğme isteminde ya da sol listedeki tek hücre (etiket ya da sözcük değer). Sayı/para/puan değerleri
+/// hücre olmaz (dokunulmaz). Mac: VehicleCell.
+/// </summary>
+/// <param name="Translated">Sözlükten gelen BÜYÜK HARF Türkçe; null ise normal çevirmenle çevrilir.</param>
+/// <param name="MaxRight">Yalnızca etiket: Türkçenin sağa uzayabileceği en uzak kenar (değerin sol kenarından 0.02 önce), normalize.</param>
+/// <param name="IsHeader">Yalnızca liste (Menu): BÜYÜK HARF başlık hücresi mi (ör. STORY) — yoksa görev/öğe adı.</param>
+public sealed record VehicleCell(ScreenBox Box, string Source, string? Translated, bool IsValue, double? MaxRight = null, bool IsHeader = false)
+{
+    /// <summary>Yalnızca liste (Menu): hücre zemin/yazı rengi ("#rrggbb"); uygulama kareden örnekler, testte null.</summary>
+    public string? Bg { get; init; }
+    public string? Fg { get; init; }
+}
 
 /// <summary>Telefon konuşmasındaki tek balon. <c>FromMe</c>: oyuncunun kendi yanıtı.</summary>
 public sealed record PhoneMessage(bool FromMe, string Text);
@@ -23,6 +37,34 @@ public sealed record ScreenBlock(ScreenKind Kind, string Text, string? Title, st
 {
     /// <summary>Yalnızca açık telefon konuşması: sıralı mesajlar (Text = hepsi "\n" ile birleşik).</summary>
     public IReadOnlyList<PhoneMessage> Messages { get; init; } = [];
+
+    /// <summary>Yalnızca araç paneli (Vehicle), düğme istemleri (Prompt) ve sol liste (Menu): satırlar halinde hücreler.</summary>
+    public IReadOnlyList<IReadOnlyList<VehicleCell>> Rows { get; init; } = [];
+
+    /// <summary>
+    /// Araç paneli / istemler / liste için izleyici anahtarı: her hücrenin kanonik (sözlük çevirisi ya da sadeleşmiş kaynak) metni.
+    /// Liste kayınca aynı satırlar başka yere gelir: ilk satırın yaklaşık yeri imzaya girer; seçili (açık zeminli) hücreler de girer.
+    /// </summary>
+    internal string VehicleSignature
+    {
+        get
+        {
+            var cells = Rows.SelectMany(r => r).ToList();
+            var sig = string.Join("|", cells.Select(c => c.Translated ?? TextMatch.Normalize(c.Source)));
+            if (Kind != ScreenKind.Menu || Rows.Count == 0 || Rows[0].Count == 0) return sig;
+            var y = Rows[0][0].Box.MinY;
+            var selected = new List<string>();
+            for (var i = 0; i < cells.Count; i++)
+            {
+                var h = cells[i].Bg;
+                if (h is { Length: 7 } && int.TryParse(h.AsSpan(1), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var v)
+                    && ((v >> 16) & 255) * 0.2126 + ((v >> 8) & 255) * 0.7152 + (v & 255) * 0.0722 > 140)
+                    selected.Add(i.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return sig + "@" + ((int)Math.Round(y / 0.03, MidpointRounding.AwayFromZero)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + "#" + string.Join(",", selected);
+        }
+    }
 }
 
 public sealed record ScreenAnalysis(ScreenMode Mode, IReadOnlyList<ScreenBlock> Blocks, PhoneInfo? Phone);
@@ -145,19 +187,296 @@ public static class ScreenText
     /// balon zemini mavi mi (oyuncunun balonu)? null döner ya da verilmezse konum kuralı (IsMine) kullanılır. Yalnızca açık konuşma
     /// bulunduğunda çağrılır (bkz. <see cref="BubbleColor.ForFrame"/>).
     /// </summary>
-    public static ScreenAnalysis Analyze(IReadOnlyList<ScreenLine> lines, Func<ScreenBox, bool?>? bubbleBlue = null)
+    public static ScreenAnalysis Analyze(IReadOnlyList<ScreenLine> input, Func<ScreenBox, bool?>? bubbleBlue = null)
     {
-        var bm = DetectMode(lines);
+        var bm = DetectMode(input);
+        var lines = input;
+        ScreenBlock? vehicle = null;
+        if (bm == ScreenMode.Game && DetectVehicle(lines) is { } veh)
+        {
+            // Araç paneli satırlarını (başlık, noktalar, R3, logo gürültüsü dahil) diğer sınıflayıcılardan al.
+            vehicle = veh.Block;
+            lines = lines.Where((_, i) => !veh.Claimed.Contains(i)).ToList();
+        }
+        // Düğme istemleri (sağ alt): tüm modlarda; kullanılan satırlar başka bloğa girmez.
+        var promptDet = DetectPrompts(lines);
         if (bm != ScreenMode.Map && DetectPhone(lines) is { } det)
         {
             var (info, chain) = det;
-            IReadOnlyList<ScreenBlock> pb = info.IsList ? [] : PhoneBlocks(chain, info.Box, bubbleBlue);
-            return new ScreenAnalysis(ScreenMode.Phone, pb, info);
+            var pb = info.IsList ? new List<ScreenBlock>() : PhoneBlocks(chain, info.Box, bubbleBlue);
+            if (promptDet is { } pp) pb.Add(pp.Block);
+            return new ScreenAnalysis(ScreenMode.Phone, pb.OrderBy(b => b.Box.MinY).ToList(), info);
         }
+        if (promptDet is { } claimedByPrompt) lines = lines.Where((_, i) => !claimedByPrompt.Claimed.Contains(i)).ToList();
         var items = Prepare(lines);
-        return bm == ScreenMode.Game
-            ? new ScreenAnalysis(ScreenMode.Game, GameBlocks(items), null)
-            : new ScreenAnalysis(bm, DescriptionBlocks(items), null);
+        List<ScreenBlock> blocks;
+        if (bm == ScreenMode.Game)
+        {
+            blocks = GameBlocks(items);
+            if (vehicle is not null) blocks.Add(vehicle);
+        }
+        else
+        {
+            blocks = DescriptionBlocks(items);
+            // Sol sütundaki liste (görev/öğe adları): açıklama kartının kullandığı satırlar listeye girmez.
+            if (DetectMenu(items, blocks.Select(b => b.Box).ToList()) is { } menu) blocks.Add(menu);
+        }
+        if (promptDet is { } pr) blocks.Add(pr.Block);
+        return new ScreenAnalysis(bm, blocks.OrderBy(b => b.Box.MinY).ToList(), null);
+    }
+
+    // --- Düğme istemleri (sağ alt) ---
+
+    /// <summary>Sözlükte bulanık eşleşme (OCR gürültüsüne karşı ≥0.85); en yakın uzunluktaki anahtar kazanır. Anahtarlar TextMatch.Normalize biçimindedir.</summary>
+    private static string? Lookup(IReadOnlyDictionary<string, string> glossary, string normalized)
+    {
+        if (glossary.TryGetValue(normalized, out var exact)) return exact;
+        string? best = null;
+        var bestDistance = int.MaxValue;
+        foreach (var (key, value) in glossary)
+        {
+            if (!TextMatch.IsSimilar(normalized, key, 0.85)) continue;
+            var d = Math.Abs(key.Length - normalized.Length);
+            if (best is null || d < bestDistance) { best = value; bestDistance = d; }
+        }
+        return best;
+    }
+
+    private static int LetterCount(string s) => s.Count(char.IsLetter);
+
+    /// <summary>İngilizce istem -> BÜYÜK HARF Türkçe. Anahtarlar TextMatch.Normalize biçimindedir.</summary>
+    internal static readonly Dictionary<string, string> PromptGlossary = new()
+    {
+        ["add marker"] = "İŞARET EKLE", ["set destination"] = "HEDEF BELİRLE", ["remove destination"] = "HEDEFİ KALDIR", ["recenter"] = "ORTALA",
+        ["close menu"] = "MENÜYÜ KAPAT", ["2d view"] = "2B GÖRÜNÜM", ["3d view"] = "3B GÖRÜNÜM", ["back"] = "GERİ", ["exit"] = "ÇIK",
+        ["select"] = "SEÇ", ["scroll"] = "KAYDIR", ["send"] = "GÖNDER", ["rerack"] = "YERİNE KOY", ["put down"] = "BIRAK", ["put away"] = "KALDIR",
+        ["lower"] = "İNDİR", ["lift"] = "KALDIR", ["throw"] = "FIRLAT", ["move hands"] = "ELLERİ OYNAT", ["leave and dress"] = "GİYİN VE ÇIK",
+        ["leave"] = "AYRIL", ["zoom"] = "YAKINLAŞTIR", ["scrub"] = "OVALA", ["adjust"] = "AYARLA", ["greet"] = "SELAMLA",
+        ["open buckme"] = "BUCKME'Yİ AÇ", ["get up"] = "KALK", ["buy"] = "SATIN AL", ["close"] = "KAPAT", ["take"] = "AL", ["pick up"] = "AL",
+        ["drop"] = "BIRAK", ["enter"] = "GİR", ["talk"] = "KONUŞ", ["interact"] = "ETKİLEŞİM", ["skip"] = "ATLA", ["confirm"] = "ONAYLA",
+        ["cancel"] = "İPTAL", ["continue"] = "DEVAM", ["retry"] = "TEKRAR DENE", ["sit"] = "OTUR", ["stand up"] = "AYAĞA KALK", ["hold"] = "BASILI TUT",
+        ["aim"] = "NİŞAN AL", ["crouch"] = "ÇÖMEL", ["jump"] = "ZIPLA", ["sprint"] = "KOŞ", ["hide"] = "SAKLAN", ["search"] = "ARA", ["call"] = "ARA",
+        ["answer"] = "YANITLA", ["hang up"] = "KAPAT", ["reply"] = "YANITLA", ["change"] = "DEĞİŞTİR", ["equip"] = "KUŞAN", ["remove"] = "ÇIKAR",
+        ["try on"] = "DENE", ["pay"] = "ÖDE", ["deposit"] = "YATIR", ["withdraw"] = "ÇEK", ["previous"] = "ÖNCEKİ", ["next"] = "SONRAKİ",
+        ["stow longarms"] = "UZUN SİLAHLARI KALDIR", ["manage"] = "YÖNET",
+        // Kayıtlı GTA 6 karelerinde görülen ek istem/etiketler.
+        ["reps"] = "TEKRAR", ["drink"] = "İÇ", ["eat"] = "YE", ["sleep"] = "UYU", ["open"] = "AÇ", ["remove marker"] = "İŞARETİ KALDIR",
+        ["options"] = "SEÇENEKLER", ["defuse"] = "ETKİSİZ HALE GETİR", ["provoke"] = "KIŞKIRT", ["taunt"] = "ALAY ET",
+        ["view comments"] = "YORUMLARI GÖR", ["damage"] = "HASAR", ["range"] = "MENZİL", ["accuracy"] = "İSABET", ["handling"] = "KULLANIM",
+        ["capacity"] = "KAPASİTE", ["very low"] = "ÇOK DÜŞÜK", ["low"] = "DÜŞÜK", ["medium"] = "ORTA", ["high"] = "YÜKSEK", ["very high"] = "ÇOK YÜKSEK",
+        ["phone"] = "TELEFON", ["reminders"] = "HATIRLATICILAR", ["photo studio"] = "FOTOĞRAF STÜDYOSU", ["marked bills"] = "İŞARETLİ PARA",
+        ["jewelry"] = "MÜCEVHER", ["narcotics"] = "UYUŞTURUCU", ["stash"] = "ZULA", ["stash bag"] = "ZULA ÇANTASI", ["teller"] = "VEZNEDAR",
+        ["local"] = "YEREL", ["vehicle"] = "ARAÇ", ["mods"] = "MODİFİYE", ["you okay"] = "İYİ MİSİN?", ["deadlifts"] = "DEADLIFT",
+        ["tactical rifle"] = "TAKTİK TÜFEK", ["wear"] = "GİY", ["look"] = "BAK", ["travel"] = "YOLCULUK YAP", ["take photo"] = "FOTOĞRAF ÇEK", ["examine"] = "İNCELE", ["flip"] = "ÇEVİR", ["undo"] = "GERİ AL", ["show text"] = "METNİ GÖSTER", ["previous tab"] = "ÖNCEKİ SEKME", ["next tab"] = "SONRAKİ SEKME", ["pilot"] = "PİLOT", ["alarm"] = "ALARM", ["tab"] = "SEKME",
+    };
+
+    /// <summary>Marka/karakter adları ve tabela parçaları: istem değildir, çevrilmez.</summary>
+    internal static readonly HashSet<string> PromptSkip = ["fleeca", "apoc", "ubermacht", "übermacht", "vapid", "lucia", "jason", "moses", "ckr",
+        "b a n k", "glory", "kingfishers", "hawk little mediator", "willard", "buckme"];
+
+    private static readonly Regex CounterRx = Rx(@"\s*(\(\s*\d+\s*/\s*\d+\s*\))\s*$");
+    private static readonly Regex GlyphTokenRx = Rx(@"^(?:[OXx0QDAΔ©®◯○●×✕△□▽⊗⊙]|\(|\)|\(\w{1,2}\)?|\w\)|[LR][123]|[^\p{L}\p{N}]+)$");
+
+    /// <summary>"TAKE AMMO PACK (0/3)" -> ("TAKE AMMO PACK", "(0/3)"); sayaç yoksa ikinci değer null.</summary>
+    public static (string Base, string? Counter) SplitCounter(string text)
+    {
+        var t = text.Trim(' ', '\t');
+        var m = CounterRx.Match(t);
+        if (!m.Success) return (t, null);
+        return (t[..m.Index].Trim(' ', '\t'), m.Groups[1].Value.Replace(" ", ""));
+    }
+
+    /// <summary>OCR'ın istem satırına eklediği denetleyici simgesi belirteçlerini (O, ©, ®, X, (, L3, R3 ...) baştan/sondan atar.</summary>
+    public static string StripPromptGlyphs(string text)
+    {
+        var toks = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).ToList();
+        // Sayaç ("(0/3)") sondaki simge sayılmaz.
+        static bool IsGlyph(string t) => !CounterRx.IsMatch(t) && GlyphTokenRx.IsMatch(t);
+        while (toks.Count > 1 && IsGlyph(toks[^1])) toks.RemoveAt(toks.Count - 1);
+        while (toks.Count > 1 && IsGlyph(toks[0])) toks.RemoveAt(0);
+        // Son sözcüğe yapışık simge ("BACK©")
+        if (toks.Count > 0 && toks[^1].Length > 3 && "©®◯○●×".Contains(toks[^1][^1])) toks[^1] = toks[^1][..^1];
+        return string.Join(' ', toks);
+    }
+
+    /// <summary>İstem sözlük çevirisi (sayaç korunur); yoksa null.</summary>
+    public static string? PromptTranslation(string text)
+    {
+        var (b, counter) = SplitCounter(text);
+        var n = TextMatch.Normalize(b);
+        if (n.Length == 0) return null;
+        var found = Lookup(PromptGlossary, n);
+        if (found is null) return null;
+        return counter is null ? found : found + " " + counter;
+    }
+
+    /// <summary>
+    /// Sağ alttaki (x≥0.55, y≥0.55) BÜYÜK HARF 1-5 sözcüklü satırlar; her satır bir hücre. Açıklama kartı başlıkları
+    /// (hemen altında küçük harfli gövde satırı olan BÜYÜK HARF satırlar) istem değildir.
+    /// </summary>
+    internal static (ScreenBlock Block, HashSet<int> Claimed)? DetectPrompts(IReadOnlyList<ScreenLine> lines)
+    {
+        var claimed = new HashSet<int>();
+        var rows = new List<IReadOnlyList<VehicleCell>>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var l = lines[i];
+            if (!(l.Confidence >= 0.5 && l.Rect.MinX >= 0.55 && l.Rect.MinY >= 0.55 && l.Rect.MaxX <= 0.997 && l.Rect.MaxY <= 1.0)) continue;
+            var stripped = StripPromptGlyphs(l.Text.Trim());
+            var (baseText, _) = SplitCounter(stripped);
+            var wordCount = baseText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+            if (!IsCapsOnly(baseText) || LetterCount(baseText) < 3 || wordCount is < 1 or > 5) continue;
+            if (PromptSkip.Contains(TextMatch.Normalize(baseText))) continue;
+            if (MoneyRx.IsMatch(baseText) || ClockRx.IsMatch(baseText) || DistanceRx.IsMatch(baseText) || MoneyRx.IsMatch(stripped)) continue;
+            // Açıklama başlığı: hemen altında (≤1.5 satır) sola hizalı küçük harfli gövde satırı var.
+            var isTitle = false;
+            for (var j = 0; j < lines.Count && !isTitle; j++)
+            {
+                var o = lines[j];
+                if (j == i || o.Confidence < 0.5 || !HasLower(o.Text)) continue;
+                var gap = o.Rect.MinY - l.Rect.MaxY;
+                isTitle = gap >= -0.004 && gap < 1.5 * Math.Max(l.Rect.Height, o.Rect.Height) && Math.Abs(o.Rect.MinX - l.Rect.MinX) <= 0.05;
+            }
+            if (isTitle) continue;
+            claimed.Add(i);
+            rows.Add([new VehicleCell(l.Rect, stripped, PromptTranslation(stripped), false)]);
+        }
+        if (rows.Count == 0) return null;
+        rows = rows.OrderBy(r => r[0].Box.MinY).ToList();
+        var cells = rows.SelectMany(r => r).ToList();
+        var box = cells.Skip(1).Aggregate(cells[0].Box, (a, c) => a.Union(c.Box));
+        var hs = cells.Select(c => c.Box.Height).Order().ToList();
+        return (new ScreenBlock(ScreenKind.Prompt, string.Join('\n', cells.Select(c => c.Source)), null, null, box, hs[hs.Count / 2], "prompt") { Rows = rows }, claimed);
+    }
+
+    // --- Para kesri ("$1,400 / $5,000") ---
+
+    private static readonly Regex MoneyFracRx = Rx(@"([\$€£]\s?\d[\d,\.]*)\s*(?:\s[1|Il!/]\s|[|/])\s*([\$€£]\s?\d[\d,\.]*)");
+    private static readonly Regex WordsAmountRx = Rx(@"^([\p{L}][\p{L}' \-]*?)\s+([\$€£]\s?\d.*|\d[\d,\.]*(?:\s*/.*)?)$");
+
+    /// <summary>OCR'ın "&lt;para&gt; 1 &lt;para&gt;" / "&lt;para&gt; | &lt;para&gt;" okumasını "&lt;para&gt; / &lt;para&gt;" yapar.</summary>
+    public static string NormalizeMoneyFraction(string text) => MoneyFracRx.Replace(text, "$1 / $2");
+
+    /// <summary>Harf içermeyen (para/sayı/eğik çizgi) parça çevirmene gitmez, olduğu gibi geçer.</summary>
+    public static bool IsPassThroughSegment(string seg) => !seg.Any(char.IsLetter);
+
+    /// <summary>"GOAL $1,400 / $5,000" -> ("GOAL", "$1,400 / $5,000"): yalnızca sözcük kısmı çevrilir, sayılar aynen kalır.</summary>
+    public static (string Words, string Amount)? SplitWordsAndAmount(string seg)
+    {
+        var m = WordsAmountRx.Match(seg.Trim(' ', '\t'));
+        if (!m.Success) return null;
+        var amount = m.Groups[2].Value;
+        // Tutar kısmında harf olmamalı
+        if (amount.Any(char.IsLetter)) return null;
+        return (m.Groups[1].Value, amount);
+    }
+
+    // --- Araç bilgi paneli (GTA 6) ---
+
+    /// <summary>İngilizce -> BÜYÜK HARF Türkçe. Anahtarlar TextMatch.Normalize biçimindedir.</summary>
+    internal static readonly Dictionary<string, string> VehicleGlossary = new()
+    {
+        ["access"] = "ERİŞİM", ["locked"] = "KİLİTLİ", ["unlocked"] = "AÇIK", ["security"] = "GÜVENLİK", ["alarmed"] = "ALARMLI",
+        ["tracker"] = "TAKİP CİHAZI", ["none"] = "YOK", ["sell value"] = "SATIŞ DEĞERİ", ["cost to register"] = "KAYIT ÜCRETİ",
+        ["speed"] = "HIZ", ["acceleration"] = "HIZLANMA", ["asphalt handling"] = "ASFALT YOL TUTUŞU", ["off road handling"] = "ARAZİ YOL TUTUŞU",
+        ["strength"] = "DAYANIKLILIK", ["rating"] = "PUAN", ["key cloner"] = "ANAHTAR KOPYALAYICI", ["standard"] = "STANDART",
+        ["basic"] = "TEMEL", ["advanced"] = "GELİŞMİŞ", ["owned"] = "SAHİPLİ", ["stolen"] = "ÇALINTI", ["registered"] = "KAYITLI",
+        ["unregistered"] = "KAYITSIZ",
+    };
+
+    /// <summary>Sözlük çevirisi (OCR gürültüsüne karşı ≥0.85 bulanık eşleşme); yoksa null.</summary>
+    public static string? VehicleTranslation(string text)
+    {
+        var n = TextMatch.Normalize(text);
+        return n.Length == 0 ? null : Lookup(VehicleGlossary, n);
+    }
+
+    private readonly record struct VehicleCand(int I, ScreenBox R, string Text);
+
+    /// <summary>
+    /// Sağ yarıda sol hizalı (x0 ±0.006) ≥4 BÜYÜK HARF etiket sütunu, en az 2'si sözlükte; aynı satırlarda sağda değerler.
+    /// İlk bilinen etiketin üstündeki sütun satırları marka/model başlığıdır (çevrilmez ama panelin parçası sayılır).
+    /// </summary>
+    internal static (ScreenBlock Block, HashSet<int> Claimed)? DetectVehicle(IReadOnlyList<ScreenLine> lines)
+    {
+        var cands = new List<VehicleCand>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var l = lines[i];
+            if (!(l.Confidence >= 0.5 && l.Rect.MinX >= 0.5 && l.Rect.MaxX <= 0.997)) continue;
+            var t = l.Text.Trim();
+            if (IsCapsOnly(t) && LetterCount(t) >= 3) cands.Add(new VehicleCand(i, l.Rect, t));
+        }
+        if (cands.Count < 4) return null;
+        var best = new List<VehicleCand>();
+        foreach (var a in cands)
+        {
+            var m = cands.Where(c => Math.Abs(c.R.MinX - a.R.MinX) <= 0.006).ToList();
+            var known = m.Count(c => VehicleTranslation(c.Text) is not null);
+            var bestKnown = best.Count(c => VehicleTranslation(c.Text) is not null);
+            if (m.Count > best.Count || (m.Count == best.Count && known > bestKnown)) best = m;
+        }
+        if (best.Count < 4 || best.Count(c => VehicleTranslation(c.Text) is not null) < 2) return null;
+        best = best.OrderBy(c => c.R.MinY).ToList();
+        var firstKnown = best.FindIndex(c => VehicleTranslation(c.Text) is not null);
+        if (firstKnown < 0) return null;
+        var header = best.Take(firstKnown).ToList();
+        var rowsC = new List<VehicleCand>();
+        foreach (var c in best.Skip(firstKnown))
+        {
+            if (rowsC.Count > 0 && c.R.MinY - rowsC[^1].R.MaxY > 0.08) break;
+            rowsC.Add(c);
+        }
+        var colX = best[0].R.MinX;
+        var memberIdx = best.Select(c => c.I).ToHashSet();
+        var claimed = header.Select(c => c.I).ToHashSet();
+        var rows = new List<IReadOnlyList<VehicleCell>>();
+        var rowBoxes = new List<ScreenBox>();
+        var withValues = 0;
+        foreach (var lab in rowsC)
+        {
+            var values = new List<(int Index, ScreenLine Line)>();
+            for (var i = 0; i < lines.Count; i++)
+            {
+                var l = lines[i];
+                if (memberIdx.Contains(i) || l.Confidence < 0.3 || l.Rect.MinX < 0.5 || l.Rect.MinX < lab.R.MaxX - 0.002) continue;
+                var ov = Math.Min(l.Rect.MaxY, lab.R.MaxY) - Math.Max(l.Rect.MinY, lab.R.MinY);
+                if (ov >= 0.5 * Math.Min(l.Rect.Height, lab.R.Height)) values.Add((i, l));
+            }
+            values = values.OrderBy(v => v.Line.Rect.MinX).ToList();
+            var known = VehicleTranslation(lab.Text);
+            if (known is null && values.Count == 0) continue;   // bilinmeyen ve değersiz satır panel satırı değil
+            claimed.Add(lab.I);
+            var cells = new List<VehicleCell>
+            {
+                new(lab.R, lab.Text, known, false, values.Count > 0 ? values[0].Line.Rect.MinX - 0.02 : null),
+            };
+            foreach (var (index, line) in values)
+            {
+                claimed.Add(index);
+                var t = line.Text.Trim();
+                // Sayı, para, puan: dokunulmaz. Küçük harfli gürültü (logo) da hücre olmaz.
+                if (!(IsCapsOnly(t) && LetterCount(t) >= 3 && LetterCount(t) > t.Count(char.IsNumber))) continue;
+                cells.Add(new VehicleCell(line.Rect, t, VehicleTranslation(t), true));
+            }
+            rows.Add(cells);
+            rowBoxes.Add(lab.R);
+            if (values.Count > 0) withValues++;
+        }
+        if (rows.Count < 2 || withValues < 2 || !rows.SelectMany(r => r).Any(c => c.Translated is not null)) return null;
+        // Panel bölgesindeki artakalan satırlar (sayfa noktaları, R3, logo gürültüsü): panele aittir, başka blok olmaz.
+        var top = best[0].R.MinY - 0.12;
+        var bottom = rowsC[^1].R.MaxY + 0.01;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var l = lines[i];
+            if (l.Rect.MinX >= colX - 0.03 && l.Rect.MinY >= top && l.Rect.MaxY <= bottom) claimed.Add(i);
+        }
+        var all = rows.SelectMany(r => r).ToList();
+        var box = all.Skip(1).Aggregate(all[0].Box, (a, c) => a.Union(c.Box));
+        var hs = rowBoxes.Select(b => b.Height).Order().ToList();
+        var block = new ScreenBlock(ScreenKind.Vehicle, string.Join('\n', all.Select(c => c.Source)), null, null, box, hs[hs.Count / 2], "vehicle") { Rows = rows };
+        return (block, claimed);
     }
 
     // --- Telefon ---
@@ -342,6 +661,8 @@ public static class ScreenText
             else if (c.X0 < 0.08 && c.Y0 >= 0.18 && c.Y0 <= 0.55 && words >= 3 && InfoBox.IsSentenceLike(text))
             {
                 if (nameLike) continue;
+                // Tüm sözcükleri büyük harfle başlayan satır cümle değil, ad/ürün adıdır ("Bandeau, Shrug & Cargos").
+                if (!text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Any(w => char.IsLower(w[0]))) continue;
                 res.Add(new ScreenBlock(ScreenKind.Info, text, null, null, c.Rect, c.Lh, "info"));
             }
             else if (c.X0 > 0.74)
@@ -354,6 +675,114 @@ public static class ScreenText
             }
         }
         return res.OrderBy(b => b.Box.MinY).ToList();
+    }
+
+    // --- Harita / menü listesi (sol sütun, yerinde çeviri) ---
+
+    /// <summary>Sol sütun BÜYÜK HARF başlıkları: İngilizce -> BÜYÜK HARF Türkçe. Anahtarlar TextMatch.Normalize biçimindedir.</summary>
+    internal static readonly Dictionary<string, string> MenuGlossary = new()
+    {
+        ["story"] = "HİKÂYE", ["optional"] = "İSTEĞE BAĞLI", ["lucia only"] = "YALNIZCA LUCIA", ["jason only"] = "YALNIZCA JASON",
+        ["personal"] = "KİŞİSEL", ["vehicles"] = "ARAÇLAR", ["weapons"] = "SİLAHLAR", ["items"] = "EŞYALAR", ["services"] = "HİZMETLER",
+        ["transport"] = "ULAŞIM",
+    };
+
+    /// <summary>Başlık sözlük çevirisi (OCR gürültüsüne karşı ≥0.85 bulanık eşleşme); yoksa null.</summary>
+    public static string? MenuTranslation(string text)
+    {
+        var n = TextMatch.Normalize(text);
+        return n.Length == 0 ? null : Lookup(MenuGlossary, n);
+    }
+
+    /// <summary>Simge artığı sayılmayacak gerçek kısa sözcükler ("Go Home", "To Do").</summary>
+    private static readonly HashSet<string> ShortRealWords = ["go", "to", "be", "do", "on", "in", "at", "no", "up", "as", "an", "if", "it", "is", "me", "my", "we", "so", "or", "of", "by", "i"];
+
+    /// <summary>
+    /// Satır başındaki simge artıklarını (madde işareti, "-", "a"/"Er" gibi 1-2 harfli belirteç) atar; kutunun sol kenarı
+    /// atılan karakter oranında sağa kayar (simge yazının solundadır).
+    /// </summary>
+    internal static (string Text, double X0) MenuClean(string text, double x0, double x1)
+    {
+        var orig = text.Trim(' ', '\t');
+        var start = 0;
+        while (start < orig.Length && !char.IsLetter(orig[start]) && !char.IsNumber(orig[start]) && orig[start] != '$') start++;
+        var t = orig[start..];
+        var space = t.IndexOf(' ');
+        if (space > 0)
+        {
+            var first = t[..space];
+            var rest = t[(space + 1)..].TrimStart(' ');
+            if (rest.Length > 0 && char.IsUpper(rest[0])
+                && ((first.Length <= 2 && (char.IsLower(first[0]) || !ShortRealWords.Contains(first.ToLowerInvariant())))
+                    || (first.Length <= 3 && first.Any(ch => !char.IsLetter(ch)))))
+                t = rest;
+        }
+        t = t.Trim(' ', '\t');
+        if (orig.Length == 0 || t.Length >= orig.Length) return (t, x0);
+        return (t, x0 + (x1 - x0) * (orig.Length - t.Length) / orig.Length);
+    }
+
+    private sealed record MenuCand(string Text, double X0, double Y0, double X1, double Y1, bool Header)
+    {
+        public double H => Y1 - Y0;
+    }
+
+    private static bool Intersects(ScreenBox a, ScreenBox b) => a.MinX < b.MaxX && b.MinX < a.MaxX && a.MinY < b.MaxY && b.MinY < a.MaxY;
+
+    /// <summary>
+    /// Haritanın/menünün sol sütunundaki liste: BÜYÜK HARF başlıklar (STORY, OPTIONAL) ve görev/öğe adları. Her satır bir hücre.
+    /// Ad satırlarından ≥3'ü sol kenarda (±0.03) hizalıysa liste sayılır; değilse null. <paramref name="avoid"/>: açıklama kartı kutuları.
+    /// </summary>
+    internal static ScreenBlock? DetectMenu(List<L> items, IReadOnlyList<ScreenBox> avoid)
+    {
+        var titles = new List<MenuCand>();
+        var headers = new List<MenuCand>();
+        foreach (var it in items)
+        {
+            if (!(it.X0 < 0.40)) continue;
+            var itemBox = ScreenBox.FromEdges(it.X0, it.Y0, it.X1, it.Y1);
+            if (avoid.Any(a => Intersects(a.Inset(-0.005, -0.005), itemBox))) continue;
+            var (cleaned, cx0) = MenuClean(it.Text, it.X0, it.X1);
+            if (LetterCount(cleaned) < 3 || MapPromptRx.IsMatch(cleaned) || MenuSelectRx.IsMatch(cleaned) || MenuBackRx.IsMatch(cleaned)) continue;
+            var words = cleaned.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+            if (IsCapsOnly(cleaned))
+            {
+                if (words <= 4) headers.Add(new MenuCand(cleaned, cx0, it.Y0, it.X1, it.Y1, true));
+            }
+            else if (words <= 8 && char.IsUpper(cleaned[0]) && !".!".Contains(cleaned[^1]))
+                titles.Add(new MenuCand(cleaned, cx0, it.Y0, it.X1, it.Y1, false));
+        }
+        // Ad satırlarının en kalabalık sol hizası.
+        (double X, int N)? align = null;
+        foreach (var a in titles)
+        {
+            var n = titles.Count(o => Math.Abs(o.X0 - a.X0) <= 0.03);
+            if (align is null || n > align.Value.N || (n == align.Value.N && a.X0 < align.Value.X)) align = (a.X0, n);
+        }
+        if (align is not { } col0 || col0.N < 3 || col0.X > 0.20) return null;
+        var col = titles.Where(o => Math.Abs(o.X0 - col0.X) <= 0.03).ToList();
+        var top = col.Min(o => o.Y0) - 0.12;
+        var bottom = col.Max(o => o.Y1) + 0.02;
+        var heads = headers.Where(o => o.X0 <= col0.X + 0.03 && o.Y0 >= top && o.Y1 <= bottom);
+        var cells = col.Concat(heads).OrderBy(o => o.Y0).ToList();
+        // Üst üste binen satır (çift okuma) tek hücre olur.
+        var kept = new List<MenuCand>();
+        foreach (var c in cells)
+        {
+            if (kept.Count > 0)
+            {
+                var p = kept[^1];
+                if (Math.Min(p.Y1, c.Y1) - Math.Max(p.Y0, c.Y0) > 0.5 * Math.Min(p.H, c.H)) continue;
+            }
+            kept.Add(c);
+        }
+        var maxRight = Math.Min(0.42, kept.Max(o => o.X1) + 0.02);
+        var rows = kept.Select(c => (IReadOnlyList<VehicleCell>)[new VehicleCell(
+            new ScreenBox(c.X0, c.Y0, c.X1 - c.X0, c.H), c.Text, c.Header ? MenuTranslation(c.Text) : null, false, maxRight, c.Header)]).ToList();
+        var flat = rows.SelectMany(r => r).ToList();
+        var box = flat.Skip(1).Aggregate(flat[0].Box, (a, c) => a.Union(c.Box));
+        var hs = flat.Select(c => c.Box.Height).Order().ToList();
+        return new ScreenBlock(ScreenKind.Menu, string.Join('\n', flat.Select(c => c.Source)), null, null, box, hs[hs.Count / 2], "menu") { Rows = rows };
     }
 
     // --- Harita / menü ---
@@ -441,9 +870,9 @@ public sealed class ScreenTracker
 
     private static bool Produces(ScreenMode m, ScreenKind k) => m switch
     {
-        ScreenMode.Game => k is ScreenKind.Objective or ScreenKind.Info or ScreenKind.Notify,
-        ScreenMode.Map or ScreenMode.Menu => k == ScreenKind.Description,
-        _ => k == ScreenKind.Phone,
+        ScreenMode.Game => k is ScreenKind.Objective or ScreenKind.Info or ScreenKind.Notify or ScreenKind.Vehicle or ScreenKind.Prompt,
+        ScreenMode.Map or ScreenMode.Menu => k is ScreenKind.Description or ScreenKind.Prompt or ScreenKind.Menu,
+        _ => k is ScreenKind.Phone or ScreenKind.Prompt,
     };
 
     /// <summary>Bu geçişte görünen blokları ver; yapılacak eylemler döner.</summary>
@@ -473,6 +902,20 @@ public sealed class ScreenTracker
             if (!seen.Add(b.Slot)) continue;
             if (!tracks.TryGetValue(b.Slot, out var t)) t = new Track(b.Kind);
             t.AbsentSince = null;
+            if (b.Kind is ScreenKind.Vehicle or ScreenKind.Prompt or ScreenKind.Menu)
+            {
+                // Araç paneli / istemler / liste: kanonik hücre metni birebir aynı 2 ardışık geçişte kararlı; sayfa/içerik değişince yeniden gönder.
+                var sig = b.VehicleSignature;
+                if (SameSignature(b.Kind, sig, t.Candidate)) t.Stable++; else t.Stable = 1;
+                t.Candidate = sig;
+                if (t.Stable >= 2 && !(t.Visible && t.Shown is { } shownSig && SameSignature(b.Kind, sig, shownSig)))
+                {
+                    t.Shown = sig; t.Visible = true;
+                    actions.Add(new ScreenAction.Translate(b));
+                }
+                tracks[b.Slot] = t;
+                continue;
+            }
             var norm = TextMatch.Normalize((b.Title is null ? "" : b.Title + " ") + b.Text);
             if (t.Candidate.Length > 0 && TextMatch.IsSimilar(t.Candidate, norm, Similarity)) t.Stable++; else t.Stable = 1;
             t.Candidate = norm;   // her zaman en son okunanı tut (kayarak gelen bildirim tamamlanınca güncellensin)
@@ -515,6 +958,18 @@ public sealed class ScreenTracker
             else if (!t.Visible && now - t.AbsentSince.Value >= ClearAfter) tracks.Remove(slot);
         }
         return actions;
+    }
+
+    /// <summary>
+    /// Liste: seçili (beyaz zeminli) satırın OCR'ı geçişten geçişe titrer ("Stanier"/"Staniel"); birebir eşitlik hiç kararlı olmaz
+    /// ve satır hiç gönderilmez. Liste için seçim aynı, hücre sayısı aynı + ≥0.9 benzerlik yeterlidir.
+    /// </summary>
+    private static bool SameSignature(ScreenKind kind, string a, string c)
+    {
+        if (a == c) return true;
+        if (kind != ScreenKind.Menu || a.Length == 0 || c.Length == 0) return false;
+        if (a.Split('#')[^1] != c.Split('#')[^1] || a.Split('|').Length != c.Split('|').Length) return false;
+        return TextMatch.IsSimilar(a, c, 0.9);
     }
 
     /// <summary>Çeviri başarısızsa aynı blok yeniden denensin.</summary>

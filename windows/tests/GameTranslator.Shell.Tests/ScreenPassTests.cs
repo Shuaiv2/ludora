@@ -9,8 +9,10 @@ public class ScreenPassTests
     private sealed class FakeTranslator : ITextTranslator
     {
         public bool Fail { get; set; }
+        /// <summary>Verilirse çeviri bu işlevden gelir (varsayılan: "TR:" + metin).</summary>
+        public Func<string, string>? Echo { get; set; }
         public Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default) =>
-            Fail ? throw new TranslatorException(TranslatorStatus.EngineFailed) : Task.FromResult("TR:" + text);
+            Fail ? throw new TranslatorException(TranslatorStatus.EngineFailed) : Task.FromResult(Echo is { } echo ? echo(text) : "TR:" + text);
     }
 
     private sealed class Harness
@@ -158,6 +160,78 @@ public class ScreenPassTests
     }
 
     [Fact]
+    public async Task PromptCellsAreSentAsLeftLabelsAndNamesAreSkipped()
+    {
+        var h = new Harness();
+        ScreenLine[] lines = [L(0.905, 0.757, 0.961, 0.781, "RECENTER"), L(0.900, 0.900, 0.960, 0.924, "ROSCOE")];
+        h.Translator.Echo = text => text.Equals("Roscoe", StringComparison.Ordinal) ? "Roscoe" : "TR:" + text;
+        h.Pass1(lines); h.Pass1(lines);
+        await WaitUntil(() => h.Sent.Count == 1);
+        var (region, items, ms) = h.Sent[0];
+        Assert.Equal("prompt", region);
+        Assert.Equal(ScreenPass.DisplayMs, ms);
+        var item = Assert.Single(items);   // ROSCOE: çeviri kaynakla aynı, atlandı
+        Assert.Equal("ORTALA", item.Text);
+        Assert.Equal("RECENTER", item.Source);
+        Assert.Equal(("label", "prompt", "left"), (item.Placement, item.Style, item.Side));
+    }
+
+    [Fact]
+    public async Task VehiclePanelIsSentAsLabelsWithValueAlignmentAndLongDuration()
+    {
+        var h = new Harness();
+        ScreenLine[] lines = [L(0.770, 0.708, 0.808, 0.732, "ACCESS"), L(0.919, 0.708, 0.958, 0.729, "LOCKED"),
+            L(0.770, 0.752, 0.818, 0.775, "SECURITY"), L(0.913, 0.752, 0.958, 0.775, "ALARMED"),
+            L(0.770, 0.796, 0.815, 0.819, "TRACKER"), L(0.951, 0.796, 0.978, 0.819, "SEALED"), L(0.770, 0.832, 0.827, 0.855, "SPEED")];
+        h.Pass1(lines); h.Pass1(lines);
+        await WaitUntil(() => h.Sent.Count == 1);
+        var (region, items, ms) = h.Sent[0];
+        Assert.Equal("vehicle", region);
+        Assert.Equal(ScreenPass.VehicleDisplayMs, ms);
+        // Bilinmeyen değer sözcüğü ("SEALED") çevirmenle çevrilip büyük harfe çevrilir.
+        Assert.Equal(["ERİŞİM", "KİLİTLİ", "GÜVENLİK", "ALARMLI", "TAKİP CİHAZI", "TR:SEALED", "HIZ"], items.Select(i => i.Text));
+        Assert.All(items, i => Assert.Equal("label", i.Placement));
+        Assert.Equal(new string?[] { null, "right", null, "right", null, "right", null }, items.Select(i => i.Align));
+        Assert.NotNull(items[0].MaxRight);
+        Assert.Null(items[1].MaxRight);
+    }
+
+    [Fact]
+    public async Task InfoCardKeepsTitleSeparateAndMirrorsColors()
+    {
+        var h = new Harness();
+        ScreenLine[] lines = [L(0.576, 0.434, 0.722, 0.465, "SET UP BANK ACCOUNT"),
+            L(0.547, 0.483, 0.797, 0.509, "Lucia needs a bank account to get her"), L(0.547, 0.519, 0.801, 0.545, "community service payments. Meet her"),
+            L(0.547, 0.556, 0.683, 0.581, "at the Fleeca nearby."), L(0.905, 0.757, 0.961, 0.781, "RECENTER")];
+        var mirrors = new Dictionary<string, (string Bg, string Fg)> { ["description"] = ("#102030", "#fafafa") };
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var result = ScreenText.Analyze(lines);
+            h.Pass.Apply(lines, result, result.Blocks.ToDictionary(b => b.Slot, _ => "dark"), 5, 0, mirrors);
+            h.Now += 0.9;
+        }
+        await WaitUntil(() => h.Sent.Any(s => s.Region == "description"));
+        var item = Assert.Single(h.Sent.First(s => s.Region == "description").Items);
+        Assert.StartsWith("TR:", item.Title);
+        Assert.Equal("SET UP BANK ACCOUNT", item.TitleSource);
+        Assert.StartsWith("TR:Lucia needs", item.Text);
+        Assert.DoesNotContain("TR:SET", item.Text);
+        Assert.True(item.Mirror);
+        Assert.False(item.Plain);
+        Assert.Equal(("#102030", "#fafafa"), (item.Bg, item.Fg));
+    }
+
+    [Fact]
+    public void CapitalizeAndFoldMatchTheMacHelpers()
+    {
+        Assert.Equal("Off-Road Handling", ScreenPass.Capitalize("OFF-ROAD HANDLING"));
+        Assert.Equal("Moses' Riata", ScreenPass.Capitalize("MOSES' RIATA"));
+        Assert.Equal("Take Ammo Pack", ScreenPass.Capitalize("TAKE AMMO PACK"));
+        Assert.Equal(ScreenPass.Fold("Incele"), ScreenPass.Fold("İNCELE"));
+        Assert.NotEqual(ScreenPass.Fold("Roscoe"), ScreenPass.Fold("TR:ROSCOE"));
+    }
+
+    [Fact]
     public void ResetClearsEveryRegionAndLiftsSuppression()
     {
         var h = new Harness();
@@ -165,7 +239,7 @@ public class ScreenPassTests
         h.Pass1([], menu); h.Pass1([], menu);
         h.Pass.Reset();
         Assert.False(h.Pass.SubtitlesSuppressed);
-        Assert.Equal(["objective", "info", "notify", "description", "phone"], h.Cleared);
+        Assert.Equal(["objective", "info", "notify", "description", "phone", "vehicle", "prompt", "menu"], h.Cleared);
         Assert.Equal([true, false], h.Suppressed);
     }
 }

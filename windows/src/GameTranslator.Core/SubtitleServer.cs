@@ -354,6 +354,17 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
             ["theme"] = item.Theme,
         };
         if (item.Speaker is { Length: > 0 } speaker) json["speaker"] = speaker;
+        if (item.Title is { Length: > 0 } title) json["title"] = title;
+        if (item.TitleSource is { Length: > 0 } titleSource) json["titleSource"] = titleSource;
+        if (item.Mirror) json["mirror"] = true;
+        if (item.Plain) json["plain"] = true;
+        if (item.Bg is { Length: > 0 } bg) json["bg"] = bg;
+        if (item.Fg is { Length: > 0 } fg) json["fg"] = fg;
+        if (item.Style is { Length: > 0 } style) json["style"] = style;
+        if (item.Side is { Length: > 0 } side) json["side"] = side;
+        if (item.Align is { Length: > 0 } align) json["align"] = align;
+        if (item.MaxRight is { } maxRight) json["maxRight"] = Round(maxRight);
+        if (item.Caps is { } caps) json["caps"] = caps;
         if (item.Messages is { Count: > 0 } messages)
             json["messages"] = messages.Select(m => new SortedDictionary<string, object>
             {

@@ -114,6 +114,32 @@ public class SubtitleServerTests
     }
 
     [Fact]
+    public void ScreenItemJson_CarriesMirrorTitlePromptAndCellFields()
+    {
+        var box = new TextBox(0.1, 0.2, 0.3, 0.3);
+        var mirror = SubtitleServer.ScreenItemJson(new ScreenItem("Gövde", "Body", box, 0.02, "over", "dark")
+            { Title = "BAŞLIK", TitleSource = "TITLE", Mirror = true, Bg = "#112233", Fg = "#ffffff" });
+        Assert.Equal("BAŞLIK", mirror["title"]);
+        Assert.Equal("TITLE", mirror["titleSource"]);
+        Assert.Equal(true, mirror["mirror"]);
+        Assert.Equal("#112233", mirror["bg"]);
+        Assert.False(mirror.ContainsKey("plain"));
+        var plain = SubtitleServer.ScreenItemJson(new ScreenItem("x", "y", box, 0.02, "over", "dark") { Mirror = true, Plain = true });
+        Assert.True(plain.ContainsKey("plain") && !plain.ContainsKey("bg"));
+        var prompt = SubtitleServer.ScreenItemJson(new ScreenItem("ORTALA", "RECENTER", box, 0.02, "label", "dark") { Style = "prompt", Side = "left" });
+        Assert.Equal("prompt", prompt["style"]);
+        Assert.Equal("left", prompt["side"]);
+        Assert.False(prompt.ContainsKey("caps") || prompt.ContainsKey("maxRight") || prompt.ContainsKey("align"));
+        var cell = SubtitleServer.ScreenItemJson(new ScreenItem("HİKÂYE", "STORY", box, 0.02, "label", "dark")
+            { Style = "cell", Caps = true, MaxRight = 0.25, Bg = "#ffffff", Fg = "#000000" });
+        Assert.Equal(true, cell["caps"]);
+        Assert.Equal(0.25m, (decimal)cell["maxRight"]);
+        Assert.Equal("cell", cell["style"]);
+        var value = SubtitleServer.ScreenItemJson(new ScreenItem("KİLİTLİ", "LOCKED", box, 0.02, "label", "dark") { Align = "right" });
+        Assert.Equal("right", value["align"]);
+    }
+
+    [Fact]
     public async Task ObsOverlayIsServedAndNotCountedAsTv()
     {
         using var server = new SubtitleServer(0);

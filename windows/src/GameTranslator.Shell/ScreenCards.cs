@@ -70,6 +70,8 @@ public static class ScreenCards
     {
         var speaker = item.Speaker?.Trim() ?? "";
         var segments = item.Text.Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+        // Başlık ayrı alan olarak gelir (TV'de ayrı satır); bilgisayar katmanında ilk (kalın) parça olur.
+        if (item.Title?.Trim() is { Length: > 0 } title) segments.Insert(0, title);
         return new OverParts(speaker, segments, speaker.Length == 0 && segments.Count > 1);
     }
 

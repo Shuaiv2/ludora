@@ -73,4 +73,44 @@ public class BubbleColorTests
         Assert.True(hint(new ScreenBox(0.5, 0.3, 0.3, 0.1)));
         Assert.False(hint(new ScreenBox(0.05, 0.6, 0.3, 0.1)));
     }
+
+    [Fact]
+    public void MirrorColors_BackgroundAndContrastingTextColor()
+    {
+        // Koyu zemin, ortada beyaz yazı şeridi (bölgenin %6'sı): zemin "#1e1e1e", yazı "#ffffff".
+        var buf = Frame((30, 30, 30));
+        for (var y = 40; y < 50; y++)
+            for (var x = 60; x < 140; x++)
+            {
+                var o = (y * W + x) * 4;
+                buf[o] = buf[o + 1] = buf[o + 2] = 255;
+            }
+        var c = BubbleColor.MirrorColors(buf, W * 4, W, H, new ScreenBox(0.1, 0.1, 0.8, 0.8));
+        Assert.Equal(("#1e1e1e", "#ffffff"), c!.Value);
+    }
+
+    [Fact]
+    public void MirrorColors_NoContrastFallsBackToWhiteOrBlack()
+    {
+        Assert.Equal(("#f0f0f0", "#000000"), BubbleColor.MirrorColors(Frame((240, 240, 240)), W * 4, W, H, new ScreenBox(0.1, 0.1, 0.5, 0.5))!.Value);
+        Assert.Equal(("#0a0a0a", "#ffffff"), BubbleColor.MirrorColors(Frame((10, 10, 10)), W * 4, W, H, new ScreenBox(0.1, 0.1, 0.5, 0.5))!.Value);
+        Assert.Null(BubbleColor.MirrorColors(Frame((10, 10, 10)), W * 4, W, H, new ScreenBox(2, 2, 0.1, 0.1)));
+    }
+
+    [Fact]
+    public void IsSolidCard_UniformIsCardGradientIsNot()
+    {
+        Assert.True(BubbleColor.IsSolidCard(Frame((200, 40, 40)), W * 4, W, H, new ScreenBox(0.1, 0.1, 0.5, 0.5)));
+        var gradient = new byte[W * H * 4];
+        for (var y = 0; y < H; y++)
+            for (var x = 0; x < W; x++)
+            {
+                var o = (y * W + x) * 4;
+                gradient[o] = gradient[o + 1] = gradient[o + 2] = (byte)(x * 255 / (W - 1));
+                gradient[o + 3] = 255;
+            }
+        Assert.False(BubbleColor.IsSolidCard(gradient, W * 4, W, H, new ScreenBox(0, 0, 1, 1)));
+        // Okunamayan bölge: kart sayılır (Mac ile aynı).
+        Assert.True(BubbleColor.IsSolidCard(gradient, W * 4, W, H, new ScreenBox(2, 2, 0.1, 0.1)));
+    }
 }
